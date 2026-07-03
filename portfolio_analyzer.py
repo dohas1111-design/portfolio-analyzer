@@ -56,6 +56,16 @@ except ImportError:
 TRADING_DAYS_PER_YEAR = 252
 RISK_FREE_RATE = 0.02  # 2% annual, a simple stand-in for a safe return like a T-bill
 
+# "Benchmarks" are indexes that represent "the market" as a whole, so you
+# can answer: did I actually beat the market, or would I have done just as
+# well (or better) putting my money in a simple index fund?
+# ^GSPC = S&P 500 (500 large US companies). ^IXIC = NASDAQ Composite
+# (heavier in tech). These are their ticker symbols on Yahoo Finance.
+BENCHMARKS = {
+    "S&P 500": "^GSPC",
+    "NASDAQ": "^IXIC",
+}
+
 
 def load_portfolio(csv_path: str) -> pd.DataFrame:
     """Read Ticker,AmountInvested pairs from the CSV."""
@@ -152,6 +162,54 @@ def compute_correlation_matrix(histories: dict[str, pd.Series]) -> pd.DataFrame:
     return returns_df.corr()
 
 
+def fetch_benchmark_history(period: str = "1y") -> dict[str, pd.Series]:
+    """Download the same period of history for each benchmark index."""
+    histories = {}
+    for name, ticker in BENCHMARKS.items():
+        try:
+            data = yf.Ticker(ticker).history(period=period)
+            if data.empty:
+                print(f"  Warning: no data returned for {name} ({ticker}). Skipping.")
+                continue
+            histories[name] = data["Close"]
+        except Exception as e:
+            print(f"  Warning: couldn't fetch {name} ({e}). Skipping.")
+    return histories
+
+
+def compute_total_return_pct(value_series: pd.Series) -> float:
+    """Percent change from the first value to the last value in a series."""
+    start = value_series.iloc[0]
+    end = value_series.iloc[-1]
+    return (end - start) / start * 100
+
+
+def print_benchmark_comparison(combined: pd.DataFrame,
+                                benchmark_histories: dict[str, pd.Series]) -> dict:
+    """
+    Compares your portfolio's total return over the period to each
+    benchmark's total return over that same period. This tells you whether
+    your picks actually outperformed just buying "the market."
+    """
+    portfolio_return = compute_total_return_pct(combined["TotalValue"])
+
+    print("\n=== Portfolio vs. Benchmarks ===")
+    print(f"Your Portfolio: {portfolio_return:+.2f}%")
+
+    results = {"Your Portfolio": portfolio_return}
+    for name, prices in benchmark_histories.items():
+        # Align to the same date range as your portfolio so it's a fair comparison
+        aligned = prices.reindex(combined.index, method="ffill").dropna()
+        if aligned.empty:
+            continue
+        bench_return = compute_total_return_pct(aligned)
+        results[name] = bench_return
+        beat_or_missed = "beat" if portfolio_return > bench_return else "underperformed"
+        print(f"{name}: {bench_return:+.2f}%  (you {beat_or_missed} this benchmark)")
+
+    return results
+
+
 def print_summary(portfolio: pd.DataFrame, combined: pd.DataFrame) -> None:
     total_invested = portfolio["AmountInvested"].sum()
     current_value = combined["TotalValue"].iloc[-1]
@@ -234,6 +292,38 @@ def save_correlation_heatmap(corr: pd.DataFrame, out_path: str = "correlation_he
     print(f"Saved: {out_path}")
 
 
+def save_benchmark_chart(combined: pd.DataFrame,
+                          benchmark_histories: dict[str, pd.Series],
+                          out_path: str = "benchmark_comparison.png") -> None:
+    """
+    Line chart comparing your portfolio's growth to each benchmark's growth,
+    all "indexed" to start at 100 — this makes it easy to compare % growth
+    even though the raw index/portfolio values are totally different scales
+    (e.g. S&P 500 sits around 5000+, your portfolio might be a few thousand
+    dollars).
+    """
+    plt.figure(figsize=(9, 5))
+
+    portfolio_indexed = combined["TotalValue"] / combined["TotalValue"].iloc[0] * 100
+    plt.plot(portfolio_indexed.index, portfolio_indexed, label="Your Portfolio", linewidth=2)
+
+    for name, prices in benchmark_histories.items():
+        aligned = prices.reindex(combined.index, method="ffill").dropna()
+        if aligned.empty:
+            continue
+        indexed = aligned / aligned.iloc[0] * 100
+        plt.plot(indexed.index, indexed, label=name, linestyle="--")
+
+    plt.title("Portfolio vs. Benchmarks (Indexed to 100)")
+    plt.xlabel("Date")
+    plt.ylabel("Growth (start = 100)")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(out_path)
+    plt.close()
+    print(f"Saved: {out_path}")
+
+
 def save_outputs(combined: pd.DataFrame, corr: pd.DataFrame) -> None:
     combined.to_csv("portfolio_value_history.csv")
     daily_returns = compute_daily_returns(combined["TotalValue"]) * 100
@@ -270,7 +360,17 @@ if __name__ == "__main__":
     else:
         print("\n(Correlation matrix needs at least 2 stocks — skipped.)")
 
+    print("\nFetching benchmark data (S&P 500, NASDAQ)...")
+    benchmark_histories = fetch_benchmark_history()
+    if benchmark_histories:
+        print_benchmark_comparison(combined, benchmark_histories)
+    else:
+        print("Could not fetch benchmark data — skipping comparison.")
+
     save_charts(combined)
+    if benchmark_histories:
+        save_benchmark_chart(combined, benchmark_histories)
+
     if corr is not None:
         save_correlation_heatmap(corr)
         save_outputs(combined, corr)

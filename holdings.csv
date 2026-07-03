@@ -1,4 +1,4 @@
-Ticker,Shares,CostBasisPerShare
-AAPL,10,150.00
-MSFT,5,280.00
-VOO,8,380.00
+Ticker,AmountInvested
+AAPL,2000
+MSFT,1500
+NVDA,1000

@@ -1,28 +1,27 @@
 """
 Portfolio Analyzer
 -------------------
-Reads a list of stock holdings from a CSV file, fetches current prices,
-and reports how the portfolio is doing.
+You tell it how much money you put into each stock (not how many shares).
+It fetches a year of price history, figures out how many shares that money
+would have bought, and tracks the value of your whole portfolio over time.
 
-FINANCE CONCEPTS USED HERE (explained once, used throughout):
+FINANCE CONCEPTS USED HERE:
 
-- Shares:            how many units of a stock you own.
-- Cost basis:        the price you paid per share when you bought it.
-                      (Total cost = Shares * CostBasisPerShare)
-- Market value:      what your shares are worth right now.
-                      (Market value = Shares * CurrentPrice)
-- Gain / Loss:       Market value - Total cost. Positive = profit (on paper),
-                      negative = loss (on paper). It's "unrealized" until you
-                      actually sell.
-- Allocation:        what percentage of your total portfolio value sits in
-                      each stock. Useful for spotting if you're overly
-                      concentrated in one company.
+- Amount invested:    the dollar amount you put into a stock. The script
+                       works out (AmountInvested / price on day 1) = shares.
+- Historical prices:  the price of a stock on every day over some past
+                       period (here, 1 year) — lets us see a trend, not
+                       just a single number.
+- Daily return:       how much the portfolio's value changed from one day
+                       to the next, as a percentage.
+- Weight:             what fraction of your total current value sits in
+                       each stock right now.
 """
 
 import sys
 import pandas as pd
 import matplotlib
-matplotlib.use("Agg")  # save charts to files instead of trying to pop up a window
+matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 try:
@@ -32,88 +31,134 @@ except ImportError:
     sys.exit(1)
 
 
-def load_holdings(csv_path: str) -> pd.DataFrame:
-    """Read the holdings CSV into a table (DataFrame)."""
+def load_portfolio(csv_path: str) -> pd.DataFrame:
+    """Read Ticker,AmountInvested pairs from the CSV."""
     df = pd.read_csv(csv_path)
-    required_cols = {"Ticker", "Shares", "CostBasisPerShare"}
-    if not required_cols.issubset(df.columns):
-        raise ValueError(f"CSV must contain columns: {required_cols}")
+    required = {"Ticker", "AmountInvested"}
+    if not required.issubset(df.columns):
+        raise ValueError(f"CSV must contain columns: {required}")
     return df
 
 
-def fetch_current_prices(tickers: list[str]) -> dict[str, float]:
+def fetch_year_of_history(tickers: list[str]) -> dict[str, pd.Series]:
     """
-    Get the latest price for each ticker from Yahoo Finance.
-    Returns a dict like {"AAPL": 213.45, "MSFT": 441.20}
+    Download 1 year of daily closing prices for each ticker.
+    Returns {"AAPL": <Series of prices indexed by date>, ...}
     """
-    prices = {}
+    histories = {}
     for ticker in tickers:
         try:
-            info = yf.Ticker(ticker).fast_info
-            prices[ticker] = float(info["last_price"])
+            data = yf.Ticker(ticker).history(period="1y")
+            if data.empty:
+                print(f"  Warning: no data returned for {ticker}. Skipping.")
+                continue
+            histories[ticker] = data["Close"]
         except Exception as e:
-            print(f"  Warning: couldn't fetch price for {ticker} ({e}). Skipping.")
-            prices[ticker] = None
-    return prices
+            print(f"  Warning: couldn't fetch history for {ticker} ({e}). Skipping.")
+    return histories
 
 
-def analyze(df: pd.DataFrame) -> pd.DataFrame:
-    """Add calculated columns: market value, cost, gain/loss, allocation %."""
-    prices = fetch_current_prices(df["Ticker"].tolist())
-    df["CurrentPrice"] = df["Ticker"].map(prices)
+def build_portfolio_value_series(portfolio: pd.DataFrame,
+                                  histories: dict[str, pd.Series]) -> pd.DataFrame:
+    """
+    For each stock: shares bought = AmountInvested / price on the first
+    available day. Then value on any later day = shares * price that day.
+    Summing across stocks gives total portfolio value over time.
+    """
+    value_frames = []
+    shares_per_ticker = {}
 
-    # Drop any rows where we couldn't get a price, rather than crash
-    df = df.dropna(subset=["CurrentPrice"]).copy()
+    for _, row in portfolio.iterrows():
+        ticker = row["Ticker"]
+        amount = row["AmountInvested"]
+        if ticker not in histories:
+            continue
 
-    df["MarketValue"] = df["Shares"] * df["CurrentPrice"]
-    df["TotalCost"] = df["Shares"] * df["CostBasisPerShare"]
-    df["GainLoss"] = df["MarketValue"] - df["TotalCost"]
-    df["GainLossPct"] = (df["GainLoss"] / df["TotalCost"]) * 100
+        prices = histories[ticker]
+        first_price = prices.iloc[0]
+        shares = amount / first_price
+        shares_per_ticker[ticker] = shares
 
-    total_value = df["MarketValue"].sum()
-    df["AllocationPct"] = (df["MarketValue"] / total_value) * 100
+        value_series = (prices * shares).rename(ticker)
+        value_frames.append(value_series)
 
-    return df.round(2)
+    if not value_frames:
+        return pd.DataFrame(), {}
+
+    combined = pd.concat(value_frames, axis=1).ffill().dropna()
+    combined["TotalValue"] = combined.sum(axis=1)
+    return combined, shares_per_ticker
 
 
-def print_summary(df: pd.DataFrame) -> None:
-    total_value = df["MarketValue"].sum()
-    total_cost = df["TotalCost"].sum()
-    total_gain = total_value - total_cost
-    total_gain_pct = (total_gain / total_cost) * 100 if total_cost else 0
+def print_summary(portfolio: pd.DataFrame, combined: pd.DataFrame) -> None:
+    total_invested = portfolio["AmountInvested"].sum()
+    current_value = combined["TotalValue"].iloc[-1]
+    profit = current_value - total_invested
+    return_pct = (profit / total_invested) * 100
 
     print("\n=== Portfolio Summary ===")
-    print(df[["Ticker", "Shares", "CurrentPrice", "MarketValue",
-               "GainLoss", "GainLossPct", "AllocationPct"]].to_string(index=False))
+    print(f"Total invested:  ${total_invested:,.2f}")
+    print(f"Portfolio value: ${current_value:,.2f}")
+    print(f"Profit/Loss:     ${profit:,.2f} ({return_pct:+.2f}%)")
 
-    print("\n--- Totals ---")
-    print(f"Total market value: ${total_value:,.2f}")
-    print(f"Total cost basis:   ${total_cost:,.2f}")
-    print(f"Total gain/loss:    ${total_gain:,.2f} ({total_gain_pct:+.2f}%)")
+    print("\n--- Current allocation ---")
+    tickers = [c for c in combined.columns if c != "TotalValue"]
+    for ticker in tickers:
+        value = combined[ticker].iloc[-1]
+        weight = (value / current_value) * 100
+        print(f"{ticker}: ${value:,.2f}  ({weight:.1f}%)")
 
 
-def save_outputs(df: pd.DataFrame, out_csv: str = "portfolio_report.csv",
-                  out_chart: str = "allocation_chart.png") -> None:
-    df.to_csv(out_csv, index=False)
+def save_charts(combined: pd.DataFrame,
+                 line_chart_path: str = "portfolio_value_over_time.png",
+                 pie_chart_path: str = "allocation_chart.png") -> None:
+    tickers = [c for c in combined.columns if c != "TotalValue"]
 
-    plt.figure(figsize=(6, 6))
-    plt.pie(df["AllocationPct"], labels=df["Ticker"], autopct="%1.1f%%")
-    plt.title("Portfolio Allocation")
-    plt.savefig(out_chart, bbox_inches="tight")
+    plt.figure(figsize=(9, 5))
+    plt.plot(combined.index, combined["TotalValue"])
+    plt.title("Portfolio Value Over Time (1 Year)")
+    plt.xlabel("Date")
+    plt.ylabel("Value ($)")
+    plt.tight_layout()
+    plt.savefig(line_chart_path)
     plt.close()
 
-    print(f"\nSaved detailed report to: {out_csv}")
-    print(f"Saved allocation chart to: {out_chart}")
+    latest = combined[tickers].iloc[-1]
+    plt.figure(figsize=(6, 6))
+    plt.pie(latest, labels=tickers, autopct="%1.1f%%")
+    plt.title("Portfolio Allocation")
+    plt.savefig(pie_chart_path, bbox_inches="tight")
+    plt.close()
+
+    print(f"\nSaved: {line_chart_path}")
+    print(f"Saved: {pie_chart_path}")
+
+
+def save_daily_returns(combined: pd.DataFrame,
+                        out_path: str = "daily_returns.csv") -> None:
+    """Day-over-day % change in total portfolio value."""
+    returns = combined["TotalValue"].pct_change().dropna() * 100
+    returns.to_frame(name="DailyReturnPct").to_csv(out_path)
+    print(f"Saved: {out_path}")
 
 
 if __name__ == "__main__":
     csv_path = sys.argv[1] if len(sys.argv) > 1 else "holdings.csv"
-    holdings = load_holdings(csv_path)
-    results = analyze(holdings)
+    portfolio = load_portfolio(csv_path)
 
-    if results.empty:
-        print("No valid prices were fetched. Check your ticker symbols or internet connection.")
+    print("Fetching price history (this can take a few seconds)...")
+    histories = fetch_year_of_history(portfolio["Ticker"].tolist())
+
+    if not histories:
+        print("No price data could be fetched. Check your tickers or internet connection.")
         sys.exit(1)
 
-    print_summary(results)
-    save_outputs(results)
+    combined, shares = build_portfolio_value_series(portfolio, histories)
+
+    if combined.empty:
+        print("Could not build a portfolio value series.")
+        sys.exit(1)
+
+    print_summary(portfolio, combined)
+    save_charts(combined)
+    save_daily_returns(combined)

@@ -1,24 +1,47 @@
 """
 Portfolio Analyzer
 -------------------
-You tell it how much money you put into each stock (not how many shares).
-It fetches a year of price history, figures out how many shares that money
-would have bought, and tracks the value of your whole portfolio over time.
+You tell it how much money you put into each stock. It fetches a year of
+price history, tracks portfolio value over time, and now also calculates
+standard risk metrics used in real finance/quant work.
 
-FINANCE CONCEPTS USED HERE:
+FINANCE CONCEPTS IN THIS VERSION:
 
-- Amount invested:    the dollar amount you put into a stock. The script
-                       works out (AmountInvested / price on day 1) = shares.
-- Historical prices:  the price of a stock on every day over some past
-                       period (here, 1 year) — lets us see a trend, not
-                       just a single number.
-- Daily return:       how much the portfolio's value changed from one day
-                       to the next, as a percentage.
-- Weight:             what fraction of your total current value sits in
-                       each stock right now.
+- Daily return:        r = (price_today - price_yesterday) / price_yesterday
+                        How much value changed, as a fraction, from one day
+                        to the next.
+
+- Volatility:           How much returns bounce around their average — a
+                        measure of risk. Bigger swings = higher volatility
+                        = riskier. We annualize it (scale it to a "per year"
+                        figure) by multiplying daily volatility by sqrt(252)
+                        — 252 being roughly the number of trading days in a
+                        year. This is the standard convention in finance.
+
+- Maximum drawdown:     The worst peak-to-trough decline your portfolio
+                        experienced. If your portfolio went from $10,000
+                        down to $7,000 before recovering, that's a 30%
+                        drawdown. It answers: "what's the worst it got?"
+                        rather than just "how did it end up?"
+
+- Sharpe ratio:         Return earned per unit of risk taken.
+                        Sharpe = (annualized return - risk-free rate) / annualized volatility
+                        The "risk-free rate" is what you'd earn doing
+                        something safe instead (like a US Treasury bond) —
+                        we default to 2%. Higher Sharpe = better return for
+                        the risk you took on. Above 1 is generally considered
+                        good, above 2 is very good.
+
+- Correlation matrix:   Shows how closely two stocks move together, from
+                        -1 (perfectly opposite) to +1 (move in lockstep).
+                        Useful for diversification: if all your stocks are
+                        highly correlated (close to +1), they'll likely all
+                        drop together in a downturn — you're less protected
+                        than you might think.
 """
 
 import sys
+import numpy as np
 import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
@@ -29,6 +52,9 @@ try:
 except ImportError:
     print("Missing dependency. Run: pip install -r requirements.txt")
     sys.exit(1)
+
+TRADING_DAYS_PER_YEAR = 252
+RISK_FREE_RATE = 0.02  # 2% annual, a simple stand-in for a safe return like a T-bill
 
 
 def load_portfolio(csv_path: str) -> pd.DataFrame:
@@ -41,10 +67,7 @@ def load_portfolio(csv_path: str) -> pd.DataFrame:
 
 
 def fetch_year_of_history(tickers: list[str]) -> dict[str, pd.Series]:
-    """
-    Download 1 year of daily closing prices for each ticker.
-    Returns {"AAPL": <Series of prices indexed by date>, ...}
-    """
+    """Download 1 year of daily closing prices for each ticker."""
     histories = {}
     for ticker in tickers:
         try:
@@ -59,14 +82,13 @@ def fetch_year_of_history(tickers: list[str]) -> dict[str, pd.Series]:
 
 
 def build_portfolio_value_series(portfolio: pd.DataFrame,
-                                  histories: dict[str, pd.Series]) -> pd.DataFrame:
+                                  histories: dict[str, pd.Series]):
     """
-    For each stock: shares bought = AmountInvested / price on the first
-    available day. Then value on any later day = shares * price that day.
-    Summing across stocks gives total portfolio value over time.
+    shares bought = AmountInvested / price on day 1.
+    value on any later day = shares * price that day.
+    Sums across stocks to get total portfolio value over time.
     """
     value_frames = []
-    shares_per_ticker = {}
 
     for _, row in portfolio.iterrows():
         ticker = row["Ticker"]
@@ -75,19 +97,59 @@ def build_portfolio_value_series(portfolio: pd.DataFrame,
             continue
 
         prices = histories[ticker]
-        first_price = prices.iloc[0]
-        shares = amount / first_price
-        shares_per_ticker[ticker] = shares
-
-        value_series = (prices * shares).rename(ticker)
-        value_frames.append(value_series)
+        shares = amount / prices.iloc[0]
+        value_frames.append((prices * shares).rename(ticker))
 
     if not value_frames:
-        return pd.DataFrame(), {}
+        return pd.DataFrame()
 
     combined = pd.concat(value_frames, axis=1).ffill().dropna()
     combined["TotalValue"] = combined.sum(axis=1)
-    return combined, shares_per_ticker
+    return combined
+
+
+def compute_daily_returns(value_series: pd.Series) -> pd.Series:
+    """r = (today - yesterday) / yesterday, as a decimal (0.01 = 1%)."""
+    return value_series.pct_change().dropna()
+
+
+def compute_annualized_volatility(daily_returns: pd.Series) -> float:
+    """Standard deviation of daily returns, scaled to a yearly figure."""
+    return daily_returns.std() * np.sqrt(TRADING_DAYS_PER_YEAR)
+
+
+def compute_max_drawdown(value_series: pd.Series) -> float:
+    """
+    Largest drop from a running peak. Returned as a negative percentage,
+    e.g. -18.5 means the portfolio fell 18.5% from its highest point.
+    """
+    running_max = value_series.cummax()
+    drawdown = (value_series - running_max) / running_max
+    return drawdown.min() * 100
+
+
+def compute_sharpe_ratio(daily_returns: pd.Series):
+    """
+    Annualized return vs annualized volatility, adjusted for the
+    risk-free rate. Returns None if volatility is zero.
+    """
+    annualized_return = daily_returns.mean() * TRADING_DAYS_PER_YEAR
+    annualized_vol = compute_annualized_volatility(daily_returns)
+    if annualized_vol == 0:
+        return None
+    return (annualized_return - RISK_FREE_RATE) / annualized_vol
+
+
+def compute_correlation_matrix(histories: dict[str, pd.Series]) -> pd.DataFrame:
+    """
+    Correlation between each pair of stocks' daily returns.
+    +1 = always move together, 0 = unrelated, -1 = always move oppositely.
+    """
+    returns = {}
+    for ticker, prices in histories.items():
+        returns[ticker] = prices.pct_change().dropna()
+    returns_df = pd.concat(returns, axis=1).dropna()
+    return returns_df.corr()
 
 
 def print_summary(portfolio: pd.DataFrame, combined: pd.DataFrame) -> None:
@@ -107,6 +169,28 @@ def print_summary(portfolio: pd.DataFrame, combined: pd.DataFrame) -> None:
         value = combined[ticker].iloc[-1]
         weight = (value / current_value) * 100
         print(f"{ticker}: ${value:,.2f}  ({weight:.1f}%)")
+
+
+def print_risk_metrics(combined: pd.DataFrame) -> None:
+    daily_returns = compute_daily_returns(combined["TotalValue"])
+    volatility = compute_annualized_volatility(daily_returns)
+    max_dd = compute_max_drawdown(combined["TotalValue"])
+    sharpe = compute_sharpe_ratio(daily_returns)
+
+    print("\n=== Risk Metrics ===")
+    print(f"Annualized volatility: {volatility * 100:.2f}%")
+    print(f"Maximum drawdown:      {max_dd:.2f}%")
+    if sharpe is not None:
+        print(f"Sharpe ratio:           {sharpe:.2f}")
+    else:
+        print("Sharpe ratio:           N/A (zero volatility)")
+
+
+def print_correlation_matrix(histories: dict[str, pd.Series]) -> pd.DataFrame:
+    corr = compute_correlation_matrix(histories)
+    print("\n=== Correlation Matrix (daily returns) ===")
+    print(corr.round(2).to_string())
+    return corr
 
 
 def save_charts(combined: pd.DataFrame,
@@ -134,12 +218,30 @@ def save_charts(combined: pd.DataFrame,
     print(f"Saved: {pie_chart_path}")
 
 
-def save_daily_returns(combined: pd.DataFrame,
-                        out_path: str = "daily_returns.csv") -> None:
-    """Day-over-day % change in total portfolio value."""
-    returns = combined["TotalValue"].pct_change().dropna() * 100
-    returns.to_frame(name="DailyReturnPct").to_csv(out_path)
+def save_correlation_heatmap(corr: pd.DataFrame, out_path: str = "correlation_heatmap.png") -> None:
+    plt.figure(figsize=(6, 5))
+    im = plt.imshow(corr, cmap="coolwarm", vmin=-1, vmax=1)
+    plt.colorbar(im, label="Correlation")
+    plt.xticks(range(len(corr.columns)), corr.columns, rotation=45)
+    plt.yticks(range(len(corr.index)), corr.index)
+    for i in range(len(corr.index)):
+        for j in range(len(corr.columns)):
+            plt.text(j, i, f"{corr.iloc[i, j]:.2f}", ha="center", va="center")
+    plt.title("Correlation Matrix")
+    plt.tight_layout()
+    plt.savefig(out_path)
+    plt.close()
     print(f"Saved: {out_path}")
+
+
+def save_outputs(combined: pd.DataFrame, corr: pd.DataFrame) -> None:
+    combined.to_csv("portfolio_value_history.csv")
+    daily_returns = compute_daily_returns(combined["TotalValue"]) * 100
+    daily_returns.to_frame(name="DailyReturnPct").to_csv("daily_returns.csv")
+    corr.to_csv("correlation_matrix.csv")
+    print("Saved: portfolio_value_history.csv")
+    print("Saved: daily_returns.csv")
+    print("Saved: correlation_matrix.csv")
 
 
 if __name__ == "__main__":
@@ -153,12 +255,26 @@ if __name__ == "__main__":
         print("No price data could be fetched. Check your tickers or internet connection.")
         sys.exit(1)
 
-    combined, shares = build_portfolio_value_series(portfolio, histories)
+    combined = build_portfolio_value_series(portfolio, histories)
 
     if combined.empty:
         print("Could not build a portfolio value series.")
         sys.exit(1)
 
     print_summary(portfolio, combined)
+    print_risk_metrics(combined)
+
+    corr = None
+    if len(histories) > 1:
+        corr = print_correlation_matrix(histories)
+    else:
+        print("\n(Correlation matrix needs at least 2 stocks — skipped.)")
+
     save_charts(combined)
-    save_daily_returns(combined)
+    if corr is not None:
+        save_correlation_heatmap(corr)
+        save_outputs(combined, corr)
+    else:
+        combined.to_csv("portfolio_value_history.csv")
+        (compute_daily_returns(combined["TotalValue"]) * 100).to_frame(
+            name="DailyReturnPct").to_csv("daily_returns.csv")

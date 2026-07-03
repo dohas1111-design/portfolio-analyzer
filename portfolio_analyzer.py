@@ -66,6 +66,10 @@ BENCHMARKS = {
     "NASDAQ": "^IXIC",
 }
 
+VAR_CONFIDENCE = 0.95      # "95% VaR" is the standard default used in finance
+MC_SIMULATIONS = 2000      # how many random future paths to simulate
+MC_DAYS = 252              # simulate 1 year ahead
+
 
 def load_portfolio(csv_path: str) -> pd.DataFrame:
     """Read Ticker,AmountInvested pairs from the CSV."""
@@ -208,6 +212,278 @@ def print_benchmark_comparison(combined: pd.DataFrame,
         print(f"{name}: {bench_return:+.2f}%  (you {beat_or_missed} this benchmark)")
 
     return results
+
+
+def compute_historical_var(daily_returns: pd.Series, confidence: float = VAR_CONFIDENCE) -> float:
+    """
+    Historical Value at Risk (VaR): "On the worst 5% of days (at 95%
+    confidence), how much did the portfolio lose, based on what actually
+    happened historically?"
+
+    Method: look at the actual distribution of past daily returns and find
+    the cutoff below which only (1 - confidence) of days fell. E.g. at 95%
+    confidence, we find the 5th percentile daily return — 95% of days were
+    better than this, 5% were worse.
+
+    Returned as a negative percentage (e.g. -3.2 means a 3.2% one-day loss).
+    """
+    percentile = (1 - confidence) * 100
+    return np.percentile(daily_returns, percentile) * 100
+
+
+def compute_parametric_var(daily_returns: pd.Series, confidence: float = VAR_CONFIDENCE) -> float:
+    """
+    Parametric (variance-covariance) VaR: same question as historical VaR,
+    but instead of using the actual observed returns, it assumes returns
+    follow a normal distribution (a bell curve) defined by the historical
+    mean and standard deviation. Quicker to compute, and standard in
+    industry, but less accurate if real returns have "fat tails" (more
+    extreme days than a bell curve predicts — common in real markets).
+    """
+    from scipy.stats import norm
+    z_score = norm.ppf(1 - confidence)  # e.g. -1.645 for 95% confidence
+    mean = daily_returns.mean()
+    std = daily_returns.std()
+    return (mean + z_score * std) * 100
+
+
+def compute_worst_day(daily_returns: pd.Series) -> tuple:
+    """The single worst day in the historical data: (date, % return)."""
+    worst_date = daily_returns.idxmin()
+    worst_return = daily_returns.loc[worst_date] * 100
+    return worst_date, worst_return
+
+
+def compute_expected_annual_return(daily_returns: pd.Series) -> float:
+    """Average daily return scaled up to a 'per year' figure."""
+    return daily_returns.mean() * TRADING_DAYS_PER_YEAR * 100
+
+
+def run_monte_carlo_simulation(current_value: float, daily_returns: pd.Series,
+                                days: int = MC_DAYS, simulations: int = MC_SIMULATIONS) -> np.ndarray:
+    """
+    Monte Carlo simulation: since we can't know the future, we simulate
+    thousands of *possible* futures instead. Each simulated day, the
+    portfolio's value moves by a randomly drawn daily return — drawn from
+    a normal distribution shaped like your portfolio's own historical mean
+    and volatility. Doing this thousands of times gives a spread of
+    plausible outcomes a year from now, rather than a single guess.
+
+    Returns an array of shape (simulations, days) — every simulated path,
+    day by day.
+    """
+    mean = daily_returns.mean()
+    std = daily_returns.std()
+
+    # Random daily returns for every simulation and every day at once
+    random_daily_returns = np.random.normal(mean, std, size=(simulations, days))
+
+    # Turn each day's % return into a running (compounding) value path
+    growth_factors = 1 + random_daily_returns
+    cumulative_growth = np.cumprod(growth_factors, axis=1)
+    value_paths = current_value * cumulative_growth
+    return value_paths
+
+
+def print_risk_analysis(combined: pd.DataFrame) -> np.ndarray:
+    daily_returns = compute_daily_returns(combined["TotalValue"])
+    current_value = combined["TotalValue"].iloc[-1]
+
+    hist_var = compute_historical_var(daily_returns)
+    param_var = compute_parametric_var(daily_returns)
+    worst_date, worst_return = compute_worst_day(daily_returns)
+    expected_return = compute_expected_annual_return(daily_returns)
+
+    print("\n=== Risk Analysis ===")
+    print(f"Historical VaR (95%):  {hist_var:.2f}%  "
+          f"(≈ ${abs(hist_var) / 100 * current_value:,.2f} potential one-day loss)")
+    print(f"Parametric VaR (95%):  {param_var:.2f}%  "
+          f"(≈ ${abs(param_var) / 100 * current_value:,.2f} potential one-day loss)")
+    print(f"Worst historical day:  {worst_return:.2f}% on {worst_date.date()}")
+    print(f"Expected yearly return: {expected_return:+.2f}% (based on this year's average)")
+
+    print("\nRunning Monte Carlo simulation (2,000 possible 1-year futures)...")
+    paths = run_monte_carlo_simulation(current_value, daily_returns)
+    ending_values = paths[:, -1]
+
+    p5, p50, p95 = np.percentile(ending_values, [5, 50, 95])
+    print(f"  5th percentile (pessimistic): ${p5:,.2f}")
+    print(f"  50th percentile (median):     ${p50:,.2f}")
+    print(f"  95th percentile (optimistic): ${p95:,.2f}")
+
+    return paths
+
+
+def save_monte_carlo_chart(paths: np.ndarray, current_value: float,
+                            out_path: str = "monte_carlo_simulation.png") -> None:
+    plt.figure(figsize=(9, 5))
+    # Plot a sample of paths (plotting all 2000 would be unreadable/slow)
+    sample_size = min(200, paths.shape[0])
+    for i in range(sample_size):
+        plt.plot(paths[i], color="steelblue", alpha=0.05)
+
+    median_path = np.median(paths, axis=0)
+    plt.plot(median_path, color="black", linewidth=2, label="Median simulated path")
+    plt.axhline(current_value, color="red", linestyle="--", label="Starting value")
+
+    plt.title("Monte Carlo Simulation: Possible 1-Year Futures")
+    plt.xlabel("Trading Days Ahead")
+    plt.ylabel("Portfolio Value ($)")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(out_path)
+    plt.close()
+    print(f"Saved: {out_path}")
+
+
+def compute_returns_matrix(histories: dict[str, pd.Series]) -> pd.DataFrame:
+    """Daily returns for every ticker, aligned by date, as one table."""
+    returns = {ticker: prices.pct_change().dropna() for ticker, prices in histories.items()}
+    return pd.concat(returns, axis=1).dropna()
+
+
+def portfolio_performance(weights: np.ndarray, mean_returns: pd.Series,
+                           cov_matrix: pd.DataFrame) -> tuple:
+    """
+    Given a set of weights (what fraction of the portfolio is in each
+    stock), return the portfolio's annualized (expected return, volatility).
+
+    Expected return = weighted average of each stock's expected return.
+    Volatility uses the covariance matrix — this is what captures
+    diversification: two volatile stocks that move *opposite* each other
+    can combine into a less volatile portfolio than either alone.
+    """
+    port_return = np.dot(weights, mean_returns) * TRADING_DAYS_PER_YEAR
+    port_variance = np.dot(weights.T, np.dot(cov_matrix * TRADING_DAYS_PER_YEAR, weights))
+    port_vol = np.sqrt(port_variance)
+    return port_return, port_vol
+
+
+def optimize_max_sharpe(mean_returns: pd.Series, cov_matrix: pd.DataFrame) -> np.ndarray:
+    """
+    Finds the mix of stocks (weights) that maximizes the Sharpe ratio —
+    the best return per unit of risk. This is the portfolio a rational
+    investor who only cares about risk-adjusted return would pick.
+
+    We use scipy's optimizer, which is built for exactly this kind of
+    problem: search for the best inputs (weights) to minimize/maximize
+    some formula, subject to constraints (weights must sum to 100%, and
+    here we don't allow negative weights — no short-selling).
+    """
+    from scipy.optimize import minimize
+
+    num_assets = len(mean_returns)
+
+    def negative_sharpe(weights):
+        port_return, port_vol = portfolio_performance(weights, mean_returns, cov_matrix)
+        return -(port_return - RISK_FREE_RATE) / port_vol  # negative because we minimize
+
+    constraints = ({"type": "eq", "fun": lambda w: np.sum(w) - 1},)  # weights sum to 1
+    bounds = tuple((0, 1) for _ in range(num_assets))                # no short-selling
+    initial_guess = num_assets * [1.0 / num_assets]                  # start equally weighted
+
+    result = minimize(negative_sharpe, initial_guess, method="SLSQP",
+                       bounds=bounds, constraints=constraints)
+    return result.x
+
+
+def optimize_min_variance(mean_returns: pd.Series, cov_matrix: pd.DataFrame) -> np.ndarray:
+    """
+    Finds the mix of stocks with the lowest possible volatility, regardless
+    of return. This is the most defensive portfolio achievable from this
+    set of stocks.
+    """
+    from scipy.optimize import minimize
+
+    num_assets = len(mean_returns)
+
+    def portfolio_vol(weights):
+        return portfolio_performance(weights, mean_returns, cov_matrix)[1]
+
+    constraints = ({"type": "eq", "fun": lambda w: np.sum(w) - 1},)
+    bounds = tuple((0, 1) for _ in range(num_assets))
+    initial_guess = num_assets * [1.0 / num_assets]
+
+    result = minimize(portfolio_vol, initial_guess, method="SLSQP",
+                       bounds=bounds, constraints=constraints)
+    return result.x
+
+
+def generate_random_portfolios(mean_returns: pd.Series, cov_matrix: pd.DataFrame,
+                                n: int = 5000) -> pd.DataFrame:
+    """
+    Generates n random portfolios (random weight combinations) and records
+    each one's (return, volatility, Sharpe ratio). Plotting all of them
+    traces out the shape of the 'efficient frontier' — the boundary of
+    the best possible risk/return combinations available from this set
+    of stocks.
+    """
+    num_assets = len(mean_returns)
+    results = []
+
+    for _ in range(n):
+        weights = np.random.random(num_assets)
+        weights /= np.sum(weights)  # normalize so they sum to 1
+        port_return, port_vol = portfolio_performance(weights, mean_returns, cov_matrix)
+        sharpe = (port_return - RISK_FREE_RATE) / port_vol
+        results.append({"Return": port_return, "Volatility": port_vol, "Sharpe": sharpe})
+
+    return pd.DataFrame(results)
+
+
+def print_optimization_results(tickers: list[str], mean_returns: pd.Series,
+                                cov_matrix: pd.DataFrame) -> dict:
+    max_sharpe_weights = optimize_max_sharpe(mean_returns, cov_matrix)
+    min_var_weights = optimize_min_variance(mean_returns, cov_matrix)
+
+    max_sharpe_return, max_sharpe_vol = portfolio_performance(max_sharpe_weights, mean_returns, cov_matrix)
+    min_var_return, min_var_vol = portfolio_performance(min_var_weights, mean_returns, cov_matrix)
+
+    print("\n=== Portfolio Optimization ===")
+    print("\n--- Maximum Sharpe Ratio Portfolio ---")
+    print(f"Expected annual return: {max_sharpe_return * 100:+.2f}%")
+    print(f"Annual volatility:      {max_sharpe_vol * 100:.2f}%")
+    print(f"Sharpe ratio:            {(max_sharpe_return - RISK_FREE_RATE) / max_sharpe_vol:.2f}")
+    print("Suggested weights:")
+    for ticker, weight in zip(tickers, max_sharpe_weights):
+        print(f"  {ticker}: {weight * 100:.1f}%")
+
+    print("\n--- Minimum Variance Portfolio ---")
+    print(f"Expected annual return: {min_var_return * 100:+.2f}%")
+    print(f"Annual volatility:      {min_var_vol * 100:.2f}%")
+    print("Suggested weights:")
+    for ticker, weight in zip(tickers, min_var_weights):
+        print(f"  {ticker}: {weight * 100:.1f}%")
+
+    return {
+        "max_sharpe": {"weights": max_sharpe_weights, "return": max_sharpe_return, "vol": max_sharpe_vol},
+        "min_var": {"weights": min_var_weights, "return": min_var_return, "vol": min_var_vol},
+    }
+
+
+def save_efficient_frontier_chart(random_portfolios: pd.DataFrame, optimization_results: dict,
+                                   out_path: str = "efficient_frontier.png") -> None:
+    plt.figure(figsize=(9, 6))
+    scatter = plt.scatter(random_portfolios["Volatility"], random_portfolios["Return"],
+                           c=random_portfolios["Sharpe"], cmap="viridis", alpha=0.4, s=8)
+    plt.colorbar(scatter, label="Sharpe Ratio")
+
+    max_sharpe = optimization_results["max_sharpe"]
+    min_var = optimization_results["min_var"]
+
+    plt.scatter(max_sharpe["vol"], max_sharpe["return"], color="red", marker="*",
+                s=400, edgecolors="black", label="Max Sharpe Portfolio")
+    plt.scatter(min_var["vol"], min_var["return"], color="blue", marker="*",
+                s=400, edgecolors="black", label="Min Variance Portfolio")
+
+    plt.title("Efficient Frontier")
+    plt.xlabel("Annual Volatility (Risk)")
+    plt.ylabel("Annual Expected Return")
+    plt.legend()
+    plt.tight_layout()
+    plt.savefig(out_path)
+    plt.close()
+    print(f"Saved: {out_path}")
 
 
 def print_summary(portfolio: pd.DataFrame, combined: pd.DataFrame) -> None:
@@ -367,9 +643,30 @@ if __name__ == "__main__":
     else:
         print("Could not fetch benchmark data — skipping comparison.")
 
+    mc_paths = print_risk_analysis(combined)
+
+    optimization_results = None
+    random_portfolios = None
+    if len(histories) > 1:
+        returns_matrix = compute_returns_matrix(histories)
+        mean_returns = returns_matrix.mean()
+        cov_matrix = returns_matrix.cov()
+        tickers = list(histories.keys())
+
+        optimization_results = print_optimization_results(tickers, mean_returns, cov_matrix)
+        print("\nGenerating efficient frontier (5,000 random portfolios)...")
+        random_portfolios = generate_random_portfolios(mean_returns, cov_matrix)
+    else:
+        print("\n(Portfolio optimization needs at least 2 stocks — skipped.)")
+
     save_charts(combined)
     if benchmark_histories:
         save_benchmark_chart(combined, benchmark_histories)
+
+    save_monte_carlo_chart(mc_paths, combined["TotalValue"].iloc[-1])
+
+    if random_portfolios is not None:
+        save_efficient_frontier_chart(random_portfolios, optimization_results)
 
     if corr is not None:
         save_correlation_heatmap(corr)

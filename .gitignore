@@ -12,6 +12,7 @@ portfolio_value_history.csv
 daily_returns.csv
 correlation_matrix.csv
 correlation_heatmap.png
+benchmark_comparison.png
 
 # Editor
 .vscode/
